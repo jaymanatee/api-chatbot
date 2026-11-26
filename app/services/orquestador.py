@@ -27,7 +27,70 @@ def leer_argumentos(texto):
     return {}
 
 
-# TODO: definir_tool() -> dict con la definicion de la tool, sacando "parameters" de PrestamoEntrada
-# TODO: ejecutar_tool(nombre, argumentos_json) -> dict con "ok" True/False
-#       (tool desconocida, JSON roto, datos invalidos o campos inventados -> ok False con el error)
-# TODO: responder(mensajes, llm) -> ChatSalida, con el bucle LLM -> tool -> LLM (maximo MAX_VUELTAS)
+def definir_tool():
+    """Definición de la tool en formato OpenAI. Los parámetros salen de PrestamoEntrada,
+    así el contrato está escrito en un solo sitio."""
+    return {
+        "type": "function",
+        "function": {
+            "name": NOMBRE_TOOL,
+            "description": "Calcula la probabilidad de impago de una solicitud de préstamo "
+            "y la decisión (aprobar, revisar o rechazar).",
+            "parameters": PrestamoEntrada.model_json_schema(),
+        },
+    }
+
+
+def ejecutar_tool(nombre, argumentos_json):
+    """Ejecuta la tool. Nunca lanza excepciones: devuelve siempre un dict con "ok"."""
+    if nombre != NOMBRE_TOOL:
+        return {"ok": False, "error": f"Herramienta desconocida: {nombre}"}
+
+    try:
+        datos = json.loads(argumentos_json)
+    except (json.JSONDecodeError, TypeError):
+        return {"ok": False, "error": "Los argumentos no son un JSON válido"}
+
+    try:
+        entrada = PrestamoEntrada.model_validate(datos)
+    except ValidationError as error:
+        # El texto del error dice qué campo falla, así el LLM puede corregirse o pedir el dato
+        return {"ok": False, "error": str(error)}
+
+    prediccion = predecir(entrada)
+    return {"ok": True, **prediccion.model_dump()}
+
+
+def responder(mensajes, llm):
+    """Bucle: LLM -> (tool -> LLM)* -> texto final. Como mucho MAX_VUELTAS llamadas al LLM."""
+    historial = [{"role": "system", "content": SISTEMA}]
+    historial += [m.model_dump() for m in mensajes]
+    herramientas = [definir_tool()]
+    herramienta_usada = None
+
+    for _ in range(MAX_VUELTAS):
+        respuesta = llm.completar(historial, herramientas)
+        llamadas = respuesta.get("tool_calls")
+
+        if not llamadas:
+            # El LLM contesta con texto: hemos terminado
+            return ChatSalida(respuesta=respuesta.get("content") or "", herramienta=herramienta_usada)
+
+        # El LLM pide una (o varias) tools: guardamos su mensaje y ejecutamos cada una
+        historial.append(respuesta)
+        for llamada in llamadas:
+            nombre = llamada["function"]["name"]
+            argumentos = llamada["function"]["arguments"]
+            resultado = ejecutar_tool(nombre, argumentos)
+            herramienta_usada = HerramientaUsada(
+                nombre=nombre, argumentos=leer_argumentos(argumentos), resultado=resultado
+            )
+            historial.append(
+                {"role": "tool", "tool_call_id": llamada["id"], "content": json.dumps(resultado)}
+            )
+
+    # Si llegamos aquí el LLM no ha terminado en MAX_VUELTAS: cortamos para no quedarnos en bucle
+    return ChatSalida(
+        respuesta="No he podido completar el cálculo. ¿Puedes revisar los datos de la solicitud?",
+        herramienta=herramienta_usada,
+    )
